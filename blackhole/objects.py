@@ -180,7 +180,7 @@ def black_hole_sphere(radius):
 class OrbitingPsi(VGroup):
     """A camera-facing Psi with short strokes trailing its motion."""
 
-    def __init__(self):
+    def __init__(self, height=0.94):
         self.actor = PsiCreature().curious(2 * RIGHT + UP)
         self.actor.scale_to_fit_height(0.94).center()
         self.accents = VGroup()
@@ -189,6 +189,7 @@ class OrbitingPsi(VGroup):
             end = start + (0.32 - abs(i) * 0.13) * LEFT
             self.accents.add(Line(start, end, color=BLUE_PALE, stroke_width=2.4))
         super().__init__(self.actor, self.accents)
+        self.scale(height / self.actor.height, about_point=ORIGIN)
         self.rest = [
             (part, part.points.copy()) for part in self.family_members_with_points()
         ]
@@ -214,10 +215,12 @@ class KerrView(VGroup):
         self.center_x = x
         self.radius = radius = 1.18 if large else 0.76
         outer = 5.7 if large else 3.12
-        self.orbit_radius = radius * (1.43 if large else 1.96)
+        self.orbit_radius = radius * (1.38 if large else 1.96)
         grid = spacetime_grid_3d(radius, outer, rim_z=-0.3).shift(x * RIGHT)
         if large:
             grid.stretch(0.81, 2, about_point=np.zeros(3))
+            for curve in grid:
+                curve.set_stroke(opacity=curve.get_stroke_opacity() * 0.55)
         self.twist = grid_twist(grid, radius, x)
         axes = (
             VGroup(
@@ -231,7 +234,9 @@ class KerrView(VGroup):
         )
         hole = black_hole_sphere(radius).rotate(VIEW_TILT, axis=RIGHT).shift(x * RIGHT)
         super().__init__(grid, axes, hole)
-        self.traveler = None if stationary else OrbitingPsi()
+        # Keep the whole figure and its motion marks between the horizon
+        # and static limit even when the projected orbit turns edge-on.
+        self.traveler = None if stationary else OrbitingPsi(0.72 if large else 0.94)
         if stationary:
             observer = PsiCreature().scale_to_fit_height(0.94).look_at(3 * LEFT)
             observer.rotate(VIEW_TILT, axis=RIGHT)
@@ -303,17 +308,10 @@ def ergosphere_surface(horizon_radius, spin=0.99):
 class TransparentErgosphere(VGroup):
     """Composite a thin front surface over the equatorial actors and horizon."""
 
-    def __init__(self, horizon_radius, spin, tilt):
+    def __init__(self, horizon_radius, spin, tilt, *, meridian_count=14):
         self.far_fill = VMobject(fill_color=TEAL, fill_opacity=0.12, stroke_width=0)
         self.near_fill = VMobject(
             fill_color="#126663", fill_opacity=0.25, stroke_width=0
-        )
-        # Grazing lines of sight pass through more of the translucent surface.
-        self.edge = VGroup(
-            *(
-                VMobject(fill_color=TEAL, fill_opacity=0.034, stroke_width=0)
-                for _ in range(10)
-            )
         )
         self.far_mesh = VMobject(
             stroke_color=TEAL, stroke_opacity=0.13, stroke_width=1.0
@@ -323,7 +321,7 @@ class TransparentErgosphere(VGroup):
         )
         super().__init__(
             VGroup(self.far_fill, self.far_mesh).set_z_index(-2),
-            VGroup(self.near_fill, self.edge, self.near_mesh).set_z_index(2),
+            VGroup(self.near_fill, self.near_mesh).set_z_index(2),
         )
 
         self.rho, self.z = static_limit_profile(
@@ -338,7 +336,7 @@ class TransparentErgosphere(VGroup):
         ]
         meridians = [
             np.broadcast_arrays(polar, phi)
-            for phi in np.linspace(0, TAU, 14, endpoint=False)
+            for phi in np.linspace(0, TAU, meridian_count, endpoint=False)
         ]
         self.mesh = []
         for theta, phi in parallels + meridians:
@@ -369,11 +367,6 @@ class TransparentErgosphere(VGroup):
         border = radius[:, None] * (x[:, None] * RIGHT + y[:, None] * screen_up)
         for fill in (self.far_fill, self.near_fill):
             fill.set_points_smoothly(border)
-        outline = self.near_fill.points
-        for band, width in zip(
-            self.edge, np.geomspace(0.012, 0.34, len(self.edge)), strict=True
-        ):
-            band.set_points(np.vstack((outline, outline[::-1] * (1 - width))))
         self.turn(0)
 
     def turn(self, angle):
@@ -390,6 +383,17 @@ class TransparentErgosphere(VGroup):
                 layer = self.near_mesh if facing[start] else self.far_mesh
                 layer.start_new_path(points[start])
                 layer.add_points_as_corners(points[start + 1 : end + 1])
+
+
+class LayeredErgosphere(TransparentErgosphere):
+    """The original shell with a translucent surface in front of its contents."""
+
+    def __init__(self, horizon_radius, tilt):
+        spin = 0.99
+        super().__init__(horizon_radius, spin, tilt)
+        self.near_fill.set_fill(opacity=0.10)
+        self.near_mesh.set_stroke(opacity=0.35, width=1.25)
+        self.submobjects = [ergosphere_surface(horizon_radius, spin), self[1]]
 
 
 class ParticleTrack(VGroup):

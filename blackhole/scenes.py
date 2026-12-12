@@ -46,11 +46,11 @@ from blackhole.creatures import PsiCreature, question_bubble, side_speech_outlin
 from blackhole.objects import (
     VIEW_TILT,
     KerrView,
+    LayeredErgosphere,
     ParticleTrack,
     TransparentErgosphere,
     black_hole_sphere,
     coordinate_frame,
-    ergosphere_surface,
     frame_dragging,
     grid_twist,
     spacetime_grid_3d,
@@ -507,7 +507,7 @@ class KerrMetric(ThreeDScene):
     def ergosphere(self):
         self.set_camera_orientation(phi=VIEW_TILT, frame_center=0.54 * IN)
         view = KerrView(large=True)
-        shell = ergosphere_surface(view.radius)
+        shell = LayeredErgosphere(view.radius, VIEW_TILT)
         outside = PsiCreature().scale_to_fit_height(0.94).look_at(3 * LEFT)
         outside.rotate(VIEW_TILT, axis=RIGHT).move_to(3.38 * RIGHT + 1.72 * DOWN)
         caption = (
@@ -521,13 +521,18 @@ class KerrMetric(ThreeDScene):
         self.change_backdrop(BLACK, SPACE_COLOR, FadeIn(view), seconds=0.72)
         self.add_fixed_in_frame_mobjects(caption)
         self.play(
-            FadeIn(shell, scale=0.6),
+            FadeIn(shell),
             Write(caption),
             FadeIn(outside),
             run_time=duration(0.94),
         )
+
+        def orbit(_, t):
+            view.pose(t)
+            shell.turn(TAU * 0.31 * t)
+
         self.play(
-            UpdateFromAlphaFunc(view, lambda mob, t: mob.pose(t), rate_func=linear),
+            UpdateFromAlphaFunc(VGroup(view, shell), orbit, rate_func=linear),
             run_time=duration(5.7),
         )
 
@@ -862,7 +867,11 @@ class PenroseProcess(ThreeDScene):
             curve.set_stroke(opacity=curve.get_stroke_opacity() * 0.31)
         twist = grid_twist(grid, HORIZON)
         twist(TAU * 0.24)
-        shell = TransparentErgosphere(HORIZON, SPIN, introductory_tilt)
+        # Split the mesh at the visible limb so the near side covers both
+        # fragments. Use the same spin as the geodesics at the crossing.
+        shell = TransparentErgosphere(
+            HORIZON, SPIN, introductory_tilt, meridian_count=20
+        )
         hole = black_hole_sphere(HORIZON).set_z_index(1)
         self.add_fixed_orientation_mobjects(hole)
         title = Tex("The Penrose process", font_size=52).shift(3.22 * UP)
