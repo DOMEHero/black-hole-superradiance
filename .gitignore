@@ -1,0 +1,4 @@
+media/
+assets/lensed_sky.png
+__pycache__/
+*.pyc
