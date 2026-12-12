@@ -1,408 +1,1053 @@
-"""Render the orbit scene with manim -qh --fps 30 blackhole/scenes.py BlackHoleOrbit."""
+"""Preview with manim -pql --fps 30 blackhole/scenes.py KerrMetric PenroseProcess."""
 
 from __future__ import annotations
 
 import numpy as np
-from manim import *
+from manim import (
+    BLACK,
+    DEGREES,
+    DL,
+    DOWN,
+    IN,
+    LEFT,
+    ORIGIN,
+    RIGHT,
+    TAU,
+    UP,
+    Circle,
+    Create,
+    FadeIn,
+    FadeOut,
+    LaggedStart,
+    Line,
+    ManimColor,
+    MathTex,
+    ReplacementTransform,
+    Tex,
+    ThreeDScene,
+    Transform,
+    TransformFromCopy,
+    UpdateFromAlphaFunc,
+    VGroup,
+    Write,
+    interpolate_color,
+    linear,
+    smooth,
+    squish_rate_func,
+)
 
-from blackhole.geodesics import R_PHOTON, RS
+from blackhole.creatures import PsiCreature, question_bubble
 from blackhole.objects import (
-    RAY_SCALE,
-    build_funnel,
-    horizon_mobject,
-    photon_sphere_mobject,
-    ray_vmobject,
+    VIEW_TILT,
+    KerrView,
+    ParticleTrack,
+    TransparentErgosphere,
+    black_hole_sphere,
+    coordinate_frame,
+    ergosphere_surface,
+    frame_dragging,
+    grid_twist,
     spacetime_grid_3d,
+    spin_arrow,
 )
-from blackhole.sky import ensure_lensed_sky, shadow_radius_fraction
-from blackhole.theme import (
-    BLUE,
-    BLUE_PALE,
-    DIM,
-    FAINT,
-    GOLD,
-    GOLD_DEEP,
-    INK,
-    MUTED,
-    TEAL,
+from blackhole.penrose import HORIZON, SPIN, penrose_decay
+from blackhole.theme import BLUE, BLUE_PALE, DIM, GOLD, INK, RED, TEAL
+
+# A slightly more deliberate pace keeps the equations readable while preserving
+# the same sequence and motion.  All scene timings go through this helper.
+TIME_SCALE = 1.5
+SPACE_COLOR = ManimColor("#131923")
+
+
+def duration(seconds: float) -> float:
+    return TIME_SCALE * seconds
+
+
+# The operators stay on the original TeX baseline throughout the four substitutions.
+TERMS = (
+    (r"ds^2", INK, r"Spacetime\\interval"),
+    (r"-\left(1-\frac{r_s}{r}\right)c^2\,dt^2", GOLD, "Time dilation"),
+    (r"\left(1-\frac{r_s}{r}\right)^{-1}dr^2", BLUE_PALE, "Radial stretching"),
+    (r"r^2\,d\Omega^2", TEAL, r"Spherical\\geometry"),
 )
 
 
-BG = "#000000"
+def schwarzschild_metric() -> MathTex:
+    interval, time, radial, angular = (tex for tex, _, _ in TERMS)
+    metric = MathTex(interval, "=", time, "+", radial, "+", angular)
+    metric.scale_to_fit_width(11.65)
+    for term, (_, color, _) in zip(metric[::2], TERMS):
+        term.set_color(color)
+    return metric
 
 
-def _panel(group, opacity=0.78):
-    bg = BackgroundRectangle(
-        group, fill_color=BLACK, fill_opacity=opacity, buff=0.12, stroke_width=0
+def expand_glyphs(source, target) -> VGroup:
+    """Let extra glyphs grow from the source without visibly cloning it."""
+    if len(source) >= len(target):
+        return VGroup(*source)
+
+    slots = np.linspace(0, len(target) - 1, len(source)).round().astype(int)
+    existing = dict(zip(slots, source, strict=True))
+    glyphs = VGroup()
+    for i, glyph in enumerate(target):
+        if i in existing:
+            glyphs.add(existing[i])
+        else:
+            nearest = np.argmin(np.abs(slots - i))
+            seed = glyph.copy().scale(0.01).move_to(source[nearest]).set_opacity(0)
+            glyphs.add(seed)
+    return glyphs
+
+
+def wrap_metric(metric: MathTex, radius: float) -> UpdateFromAlphaFunc:
+    """Bend the TeX outlines around the horizon, preserving their arc length initially."""
+    glyphs = metric.family_members_with_points()
+    originals = [glyph.points.copy() for glyph in glyphs]
+    ring_radius = (metric.width + 0.25) / TAU
+    bend = squish_rate_func(smooth, 0, 0.71)
+    contract = squish_rate_func(smooth, 0.65, 1)
+
+    def wrap(_, alpha):
+        turn, shrink = bend(alpha), contract(alpha)
+        scale = 1 - shrink * (1 - radius / ring_radius)
+        for glyph, points in zip(glyphs, originals):
+            x, y = points[:, 0], points[:, 1] * (1 - shrink)
+            angle = x * turn / ring_radius
+            # sinc keeps the straight-line limit well defined at zero curvature.
+            arc = x * np.sinc(angle / TAU)
+            glyph.points[:, 0] = scale * (arc * np.cos(angle / 2) + y * np.sin(angle))
+            glyph.points[:, 1] = scale * (
+                ring_radius * turn - arc * np.sin(angle / 2) + y * np.cos(angle)
+            )
+        metric.set_opacity(1 - shrink**3)
+
+    return UpdateFromAlphaFunc(metric, wrap, rate_func=linear, remover=True)
+
+
+def kerr_metric():
+    """Boyer–Lindquist coordinates, with a = J/(Mc), Σ = r²+a²cos²θ,
+    Δ = r²-r_s r+a². The mixed term includes both symmetric metric entries.
+    """
+    first = MathTex(
+        r"ds^2",
+        "=",
+        r"-\left(1-\frac{r_s r}{\Sigma}\right)c^2\,dt^2",
+        r"-\frac{2r_s r a\sin^2\theta}{\Sigma}\,c\,dt\,d\phi",
     )
-    return VGroup(bg, group)
+    second = MathTex(
+        "+",
+        r"\frac{\Sigma}{\Delta}\,dr^2",
+        "+",
+        r"\Sigma\,d\theta^2",
+        "+",
+        r"\left(r^2+a^2+\frac{r_s r a^2\sin^2\theta}{\Sigma}\right)"
+        r"\sin^2\theta\,d\phi^2",
+    )
+    first[2].set_color(GOLD)
+    second[1].set_color(BLUE_PALE)
+    second[3].set_color(TEAL)
+    second[5].set_color(TEAL)
+    return VGroup(first, second).arrange(DOWN, buff=0.68).scale_to_fit_width(12.6)
 
 
-class BlackHoleOrbit(ThreeDScene):
+def geometry_to_metric(camera, sphere, grid, metric):
+    """Pair the visible geometry with TeX outlines in screen coordinates."""
+
+    def project(mob):
+        projected = mob.copy()
+        points = camera.transform_points_pre_display(mob, mob.points.copy())
+        points[:, 2] = 0
+        return projected.set_points(points).set_shade_in_3d(False)
+
+    # The sphere becomes ds². Pair each band of the grid with its equation
+    # row from left to right, so each curve moves toward a nearby glyph.
+    interval = VGroup(*metric[0][0].copy().family_members_with_points())
+    rows = [
+        VGroup(*metric[0][1:].copy().family_members_with_points()).sort(),
+        VGroup(*metric[1].copy().family_members_with_points()).sort(),
+    ]
+    curves = []
+    for curve in grid:
+        projected = project(curve)
+        if isinstance(curve, Circle):
+            # Shorter arcs keep the rings from sweeping across the whole frame.
+            curves.extend(projected.get_subcurve(i / 6, (i + 1) / 6) for i in range(6))
+        else:
+            curves.append(projected)
+    curves.sort(key=lambda curve: -curve.get_y())
+    split = round(len(curves) * len(rows[0]) / sum(map(len, rows)))
+    source, target = VGroup(), VGroup()
+    for band, row in zip((curves[:split], curves[split:]), rows, strict=True):
+        parts = VGroup(*band).sort()
+        source.add(*expand_glyphs(parts, row))
+        target.add(*expand_glyphs(row, parts))
+
+    # Draw the sphere last so it still occludes the grid at the start.
+    source.add(*expand_glyphs(VGroup(project(sphere)), interval))
+    target.add(*interval)
+    return source, target
+
+
+class KerrMetric(ThreeDScene):
     def construct(self):
-        self.camera.background_color = "#181B21"
         self.camera.should_apply_shading = False
-        self.set_camera_orientation(
+        self.set_camera_orientation(phi=0, theta=-90 * DEGREES, focal_distance=1e5)
+        self.next_section("Einstein field equations")
+        field = self.field_equations()
+        self.next_section("Schwarzschild assumptions")
+        vacuum = self.assumptions(field)
+        self.next_section("Schwarzschild metric")
+        metric = self.introduce_metric(vacuum)
+        self.next_section("Term explanations")
+        self.explain_terms(metric)
+        self.next_section("Metric to geometry")
+        sphere, grid, axes, labels = self.black_hole(metric)
+        self.next_section("Psi asks about rotation")
+        self.ask_about_rotation()
+        self.next_section("Frame dragging")
+        self.play(
+            frame_dragging(grid, sphere.radius),
+            spin_arrow(sphere.radius, self.camera.get_theta()),
+            run_time=duration(4.4),
+        )
+        self.next_section("Kerr metric")
+        metric = self.reveal_kerr_metric(sphere, grid, axes, labels)
+        self.next_section("Can Psi stand still?")
+        self.thought_experiment(metric)
+        self.next_section("Static limit")
+        self.static_limit(metric)
+        self.next_section("Inside and outside the ergosphere")
+        self.ergosphere()
+
+    def field_equations(self):
+        field = MathTex(
+            r"G_{\mu\nu}",
+            "=",
+            r"\frac{8\pi G}{c^4}",
+            r"T_{\mu\nu}",
+            font_size=100,
+        )
+        field[0].set_color(TEAL)
+        field[3].set_color(GOLD)
+        self.play(Write(field), run_time=duration(0.9))
+        self.wait(duration(0.75))
+        self.play(field.animate.scale(0.76).move_to(UP * 1.15), run_time=duration(0.45))
+        return field
+
+    def assumptions(self, field):
+        matter = MathTex(r"T_{\mu\nu}", "=", "0", color=GOLD, font_size=54)
+        symmetry = MathTex(
+            r"\mathrm{SO}(3)\subseteq\mathrm{Isom}(g)", color=TEAL, font_size=48
+        )
+        spin = MathTex("J=0", color=BLUE_PALE, font_size=54)
+        conditions = VGroup(matter, symmetry, spin).arrange(RIGHT, buff=1.1).shift(DOWN)
+        self.play(
+            LaggedStart(*(Write(eq) for eq in conditions), lag_ratio=0.85),
+            run_time=duration(1.45),
+        )
+        self.wait(duration(0.4))
+
+        vacuum = MathTex(
+            r"G_{\mu\nu}",
+            "=",
+            "0",
+            r"\quad\Longleftrightarrow\quad",
+            r"R_{\mu\nu}",
+            "=",
+            "0",
+            font_size=72,
+        ).move_to(field)
+        vacuum[0].set_color(TEAL)
+        vacuum[4].set_color(TEAL)
+        # Only the vacuum condition removes the source term.
+        self.play(
+            ReplacementTransform(field[:2], vacuum[:2]),
+            FadeOut(field[2:], target_position=vacuum[2], scale=0.2),
+            TransformFromCopy(matter[2], vacuum[2], path_arc=-0.5),
+            run_time=duration(0.6),
+        )
+        self.play(
+            Write(vacuum[3]),
+            Write(vacuum[4:]),
+            FadeOut(conditions, shift=0.18 * DOWN),
+            run_time=duration(0.65),
+        )
+        self.wait(duration(0.55))
+        return vacuum
+
+    def introduce_metric(self, vacuum):
+        metric = schwarzschild_metric()
+        # Pair the seven groups in reading order. In particular, the first
+        # equals sign keeps its shape as it travels to the new baseline.
+        self.remove(*vacuum)
+        self.play(
+            LaggedStart(
+                *(
+                    Transform(
+                        expand_glyphs(source, target),
+                        target,
+                        replace_mobject_with_target_in_scene=True,
+                    )
+                    for source, target in zip(vacuum, metric, strict=True)
+                ),
+                lag_ratio=0.065,
+            ),
+            run_time=duration(1.05),
+        )
+        self.add(metric)
+        self.wait(duration(1.15))
+        return metric
+
+    def explain_terms(self, metric):
+        terms = metric[::2]
+        for i, (term, (_, color, words)) in enumerate(zip(terms, TERMS)):
+            phrase = Tex(words, font_size=33 if i == 0 else 37, color=color)[0].move_to(
+                term
+            )
+            if i == 0:
+                phrase.align_to(term, RIGHT)
+            elif i == len(terms) - 1:
+                phrase.align_to(term, LEFT)
+
+            animated = expand_glyphs(term.copy(), phrase)
+            original = animated.copy()
+            label = expand_glyphs(phrase, term)
+            self.remove(term)
+            self.play(
+                Transform(animated, label),
+                run_time=duration(0.5),
+            )
+            self.wait(duration(0.8))
+            self.play(
+                Transform(animated, original),
+                run_time=duration(0.5),
+            )
+            self.remove(animated)
+            self.add(term)
+
+        self.add(metric)
+        self.wait(duration(0.5))
+
+    def black_hole(self, metric):
+        radius = 1.0
+        sphere = black_hole_sphere(radius)
+        grid = spacetime_grid_3d(horizon_radius=radius)
+        axes, labels = coordinate_frame()
+        self.add_fixed_orientation_mobjects(sphere)
+        sphere.set_opacity(0)
+
+        def reveal(_, alpha):
+            self.camera.background_color = interpolate_color(BLACK, SPACE_COLOR, alpha)
+            sphere.set_opacity(alpha)
+
+        self.play(
+            wrap_metric(metric, radius),
+            UpdateFromAlphaFunc(
+                sphere, reveal, rate_func=squish_rate_func(smooth, 0.65, 1)
+            ),
+            run_time=duration(1.65),
+        )
+
+        # Expand a shallow grid first, then pull its throat down as the view tilts.
+        seed = grid.copy().scale(0.19, about_point=ORIGIN).set_opacity(0)
+        self.add(seed)
+        self.move_camera(
             phi=68 * DEGREES,
             theta=-60 * DEGREES,
-            zoom=0.82,
-            focal_distance=100,
-            frame_center=OUT * 1.7,
+            frame_center=1.36 * IN,
+            added_anims=[
+                ReplacementTransform(seed, grid),
+                FadeIn(axes, rate_func=squish_rate_func(smooth, 0.63, 1)),
+            ],
+            run_time=duration(1.55),
+        )
+        self.add_fixed_orientation_mobjects(*labels)
+        self.move_camera(
+            theta=-32 * DEGREES,
+            phi=67 * DEGREES,
+            added_anims=[FadeIn(labels, rate_func=squish_rate_func(smooth, 0, 0.12))],
+            run_time=duration(3.8),
+        )
+        self.wait(duration(0.35))
+        return sphere, grid, axes, labels
+
+    def ask_about_rotation(self):
+        psi = PsiCreature().to_corner(DL, buff=0.39)
+        bubble = question_bubble().shift(4.06 * LEFT + 0.65 * DOWN)
+        self.add_fixed_in_frame_mobjects(psi)
+        self.play(FadeIn(psi, shift=1.95 * UP + 0.28 * RIGHT), run_time=duration(0.94))
+        self.play(psi.blink(), run_time=duration(0.14))
+        self.play(
+            psi.animate.curious(self.camera.project_point(ORIGIN)),
+            run_time=duration(0.38),
         )
 
-        axes = ThreeDAxes(
-            x_range=[-6.3, 6.3, 1],
-            y_range=[-6.3, 6.3, 1],
-            z_range=[-1.8, 5.2, 1],
-            x_length=12.6,
-            y_length=12.6,
-            z_length=7.0,
-            axis_config={
-                "color": "#9097A3",
-                "stroke_width": 1.4,
-                "include_ticks": False,
-                "tip_width": 0.12,
-                "tip_height": 0.16,
-            },
+        self.add_fixed_in_frame_mobjects(bubble)
+        self.play(
+            FadeIn(bubble, target_position=bubble.get_corner(DL), scale=0.12),
+            run_time=duration(0.36),
         )
-        axes.shift(-axes.c2p(0, 0, 0))
-        axes.set_shade_in_3d(True)
-        labels = VGroup(*[
-            MathTex(name, font_size=28, color=DIM).move_to(axes.c2p(*position))
-            for name, position in [
-                ("x", (6.65, 0, 0)),
-                ("y", (0, 6.65, 0)),
-                ("z", (0, 0, 5.55)),
-            ]
-        ])
+        self.wait(duration(1.26))
+        self.play(psi.blink(), run_time=duration(0.15))
+        self.wait(duration(0.42))
+        self.play(
+            FadeOut(bubble), FadeOut(psi, shift=0.38 * DOWN), run_time=duration(0.65)
+        )
+        self.remove_fixed_in_frame_mobjects(psi, bubble)
 
-        grid = spacetime_grid_3d()
-        black_hole = Sphere(
-            center=ORIGIN,
-            radius=1.0,
-            resolution=(20, 32),
-            fill_color=BLACK,
-            fill_opacity=1,
-            checkerboard_colors=[BLACK, BLACK],
-            stroke_width=0,
+    def reveal_kerr_metric(self, sphere, grid, axes, labels):
+        metric = kerr_metric()
+        source, target = geometry_to_metric(self.camera, sphere, grid, metric)
+        self.remove_fixed_orientation_mobjects(sphere)
+        self.remove(sphere, grid)
+        self.add_fixed_in_frame_mobjects(source)
+
+        grid_parts = source[: -len(metric[0][0])]
+
+        def finish_styles(_, alpha):
+            self.camera.background_color = interpolate_color(SPACE_COLOR, BLACK, alpha)
+            # Fill the letterforms as the grid strokes settle into their outlines.
+            fill = smooth(max(0, (alpha - 0.65) / 0.35))
+            for part in grid_parts:
+                part.set_fill(opacity=part.get_fill_opacity() * fill)
+
+        # Keep the angle fixed and make Cairo redraw the changing background.
+        self.move_camera(
+            theta=self.camera.get_theta(),
+            added_anims=[
+                Transform(source, target),
+                FadeOut(axes, *labels, rate_func=squish_rate_func(smooth, 0, 0.55)),
+                UpdateFromAlphaFunc(VGroup(), finish_styles, remover=True),
+            ],
+            run_time=duration(1.26),
         )
-        shadow = VGroup(*[
-            Circle(
-                radius=radius * self.camera.get_zoom(),
-                stroke_width=0,
-                fill_color=BLACK,
-                fill_opacity=0.045,
-                shade_in_3d=True,
+        self.remove_fixed_orientation_mobjects(*labels)
+        self.remove_fixed_in_frame_mobjects(source)
+        self.remove(source)
+        self.set_camera_orientation(phi=0, theta=-90 * DEGREES, frame_center=ORIGIN)
+        self.add(metric)
+        self.wait(duration(1.2))
+        return metric
+
+    def thought_experiment(self, metric):
+        observer = PsiCreature().scale_to_fit_height(1.55).to_edge(DOWN, buff=0.18)
+        question = Tex("Which case is true?", font_size=44).next_to(
+            observer, UP, buff=0.29
+        )
+        self.add_fixed_in_frame_mobjects(metric, observer)
+        self.set_camera_orientation(
+            phi=VIEW_TILT, frame_center=1.14 * IN / np.sin(VIEW_TILT)
+        )
+        offset = 3.43
+        visions = VGroup(KerrView(-offset), KerrView(offset, stationary=True))
+        # Hold the equation in screen space so it can leave as the two views appear.
+        self.change_backdrop(
+            BLACK,
+            SPACE_COLOR,
+            FadeOut(
+                metric, shift=0.23 * UP, rate_func=squish_rate_func(smooth, 0, 0.46)
+            ),
+            FadeIn(observer, shift=0.8 * UP),
+            FadeIn(visions, rate_func=squish_rate_func(smooth, 0.38, 1)),
+            seconds=1.14,
+        )
+        self.remove_fixed_in_frame_mobjects(metric)
+
+        def advance(start, end, *acting):
+            def orbit(pair, alpha):
+                for view in pair:
+                    view.pose(start + (end - start) * alpha)
+
+            self.play(
+                UpdateFromAlphaFunc(visions, orbit, rate_func=linear),
+                *acting,
+                run_time=duration(5.4 * (end - start)),
             )
-            for radius in np.linspace(1.85, 1.0, 48)
-        ])
 
-        self.add(axes, grid, shadow, black_hole)
-        self.add_fixed_orientation_mobjects(*shadow, *labels)
-        self.begin_ambient_camera_rotation(rate=TAU / 48)
-        self.wait(24)
-        self.stop_ambient_camera_rotation()
-
-
-class SchwarzschildBlackHole(MovingCameraScene):
-    def construct(self):
-        self.camera.background_color = BG
-
-        self.next_section("title")
-        self.act_title()
-
-        self.next_section("curved_spacetime")
-        self.act_curved_spacetime()
-
-        self.next_section("light_bending")
-        self.act_light_bending()
-
-        self.next_section("cinematic")
-        self.act_cinematic()
-
-    # ------------------------------------------------------------------
-    def act_title(self):
-        title_top = Tex("The", font_size=44, color=FAINT)
-        title_main = Tex("Schwarzschild Black Hole", font_size=62, color=INK)
-        subtitle = Tex(
-            "the geometry of a non-rotating mass",
-            font_size=30,
-            color=MUTED,
+        advance(
+            0, 0.10, observer.animate.tilt(10 * DEGREES).look_at(offset * LEFT + UP)
         )
-        rule = Line(LEFT * 2.1, RIGHT * 2.1, color=BLUE, stroke_width=1.2)
-
-        heading = VGroup(title_top, title_main, rule, subtitle).arrange(
-            DOWN, buff=0.18, aligned_edge=ORIGIN
+        self.add_fixed_in_frame_mobjects(question)
+        advance(0.10, 0.29, Write(question))
+        advance(0.29, 0.46)
+        advance(
+            0.46,
+            0.58,
+            observer.animate.tilt(-20 * DEGREES).look_at(offset * RIGHT + UP),
         )
-        heading.move_to(UP * 1.75)
-
-        metric = MathTex(
-            r"ds^2 = -\left(1-\frac{r_s}{r}\right)c^2\,dt^2",
-            r"+ \left(1-\frac{r_s}{r}\right)^{-1}dr^2 + r^2\,d\Omega^2",
-            font_size=36,
-        ).arrange(DOWN, buff=0.22, aligned_edge=LEFT)
-        metric.next_to(heading, DOWN, buff=1.05)
-        metric[0].set_color(INK)
-        metric[1].set_color(BLUE_PALE)
-
-        schwarzschild_radius = MathTex(
-            r"r_s = \frac{2GM}{c^2}", font_size=42, color=GOLD
+        advance(0.58, 1)
+        self.change_backdrop(
+            SPACE_COLOR, BLACK, FadeOut(visions, observer, question), seconds=0.5
         )
-        schwarzschild_radius.next_to(metric, DOWN, buff=0.55)
+        self.remove_fixed_in_frame_mobjects(observer, question)
+        self.set_camera_orientation(phi=0, frame_center=ORIGIN)
+        self.play(FadeIn(metric), run_time=duration(0.6))
+        self.wait(duration(0.55))
 
-        self.play(Write(title_top, run_time=0.7))
-        self.play(Write(title_main, run_time=1.4))
-        self.play(Create(rule), FadeIn(subtitle, shift=DOWN * 0.1), run_time=0.9)
-        self.wait(0.5)
-        self.play(Write(metric, run_time=2.0))
-        self.play(FadeIn(schwarzschild_radius, shift=UP * 0.15), run_time=0.8)
-        self.wait(2.2)
+    def change_backdrop(self, start, end, *animations, seconds):
+        def shade(_, alpha):
+            self.camera.background_color = interpolate_color(start, end, alpha)
 
-        group = VGroup(heading, metric, schwarzschild_radius)
-        self.play(FadeOut(group, shift=UP * 0.25), run_time=1.1)
-
-    # ------------------------------------------------------------------
-    def act_curved_spacetime(self):
-        flat, anchor_flat, center_flat = build_funnel(warp=0.0)
-        warped, anchor_warp, center_warp = build_funnel(warp=1.0)
-
-        grid_label = MathTex(
-            r"z = 2\sqrt{r_s\,(r-r_s)}", font_size=30, color=TEAL
+        self.move_camera(
+            theta=self.camera.get_theta(),
+            added_anims=[
+                *animations,
+                UpdateFromAlphaFunc(VGroup(), shade, remover=True),
+            ],
+            run_time=duration(seconds),
         )
-        grid_caption = Tex("embedding of the spatial slice", font_size=24, color=FAINT)
-        grid_note = VGroup(grid_label, grid_caption).arrange(
-            DOWN, buff=0.1, aligned_edge=LEFT
+
+    def ergosphere(self):
+        self.set_camera_orientation(phi=VIEW_TILT, frame_center=0.54 * IN)
+        view = KerrView(large=True)
+        shell = ergosphere_surface(view.radius)
+        outside = PsiCreature().scale_to_fit_height(0.94).look_at(3 * LEFT)
+        outside.rotate(VIEW_TILT, axis=RIGHT).move_to(3.38 * RIGHT + 1.72 * DOWN)
+        caption = (
+            VGroup(
+                Tex("Ergosphere", color=TEAL, font_size=52),
+                ergosphere_interval().scale(0.72),
+            )
+            .arrange(RIGHT, buff=0.64)
+            .shift(3.14 * UP)
         )
-        grid_note.to_corner(UL, buff=0.45)
-
-        self.play(FadeIn(flat, run_time=1.5))
-        self.play(FadeIn(grid_note, shift=RIGHT * 0.15), run_time=0.7)
-
-        # The mass itself: a small gold pulse at the centre.
-        mass = Dot(center_flat, radius=0.045, color=GOLD)
-        mass_label = MathTex("M", font_size=34, color=GOLD)
-        mass_label.next_to(mass, RIGHT, buff=0.22)
-        pulse = Circle(
-            radius=0.12, color=GOLD, stroke_width=2.5, stroke_opacity=0.75
-        ).move_to(center_flat)
-
-        self.play(FadeIn(mass, scale=0.6), FadeIn(mass_label, shift=RIGHT * 0.1))
+        self.change_backdrop(BLACK, SPACE_COLOR, FadeIn(view), seconds=0.72)
+        self.add_fixed_in_frame_mobjects(caption)
         self.play(
-            Create(pulse),
-            pulse.animate.scale(4.2).set_stroke(opacity=0),
-            run_time=1.1,
-            rate_func=smooth,
+            FadeIn(shell, scale=0.6),
+            Write(caption),
+            FadeIn(outside),
+            run_time=duration(0.94),
         )
-        self.wait(0.3)
-
-        # Space bends.
-        self.play(FadeOut(mass), FadeOut(mass_label), FadeOut(pulse), run_time=0.4)
-        self.play(Transform(flat, warped, run_time=3.0, rate_func=smooth))
-        self.wait(0.4)
-
-        # The event horizon at the bottom of the well.
-        r_label = MathTex(r"r = r_s", font_size=34, color=GOLD)
-        h_label = Tex("event horizon", font_size=28, color=FAINT)
-        h_group = VGroup(r_label, h_label).arrange(
-            DOWN, buff=0.08, aligned_edge=LEFT
-        )
-        h_group.next_to(anchor_warp, RIGHT, buff=0.7)
-        leader = Line(
-            anchor_warp,
-            h_group.get_left() + RIGHT * 0.06,
-            color=GOLD_DEEP,
-            stroke_width=1.1,
-            stroke_opacity=0.7,
-        )
-        target = Dot(anchor_warp, radius=0.028, color=GOLD)
-
-        caption = Tex(
-            "mass tells spacetime how to curve",
-            font_size=29,
-            color=DIM,
-        )
-        caption.to_corner(DL, buff=0.5)
-
-        glow = VGroup(
-            Circle(radius=0.45, color=GOLD, stroke_width=14, stroke_opacity=0.04),
-            Circle(radius=0.35, color=GOLD, stroke_width=5, stroke_opacity=0.10),
-        ).move_to(center_warp)
-
-        self.play(FadeIn(glow, scale=0.85), run_time=1.0)
         self.play(
-            FadeIn(h_group, shift=RIGHT * 0.15),
-            Create(leader),
-            FadeIn(target, scale=0.5),
-            FadeIn(caption, shift=UP * 0.1),
-            run_time=0.9,
+            UpdateFromAlphaFunc(view, lambda mob, t: mob.pose(t), rate_func=linear),
+            run_time=duration(5.7),
         )
-        self.wait(2.6)
 
+    def static_limit(self, metric):
+        reduced = self.set_spatial_differentials_to_zero(metric)
+        line = self.expand_time_term(reduced)
+        self.solve_static_limit(line)
+
+    def set_spatial_differentials_to_zero(self, metric):
+        first, second = metric
+
+        # Each affected TeX term ends in dφ or in a squared differential.
+        # Keep the coefficient and the rest of the equation perfectly still.
+        def substitute(*terms):
+            replacements = []
+            for term in terms:
+                squared = term is not first[3]
+                tail = term[-3:] if squared else term[-2:]
+                replacement = MathTex(
+                    r"\cdot 0^2" if squared else r"\cdot 0",
+                    color=term.get_color(),
+                    font_size=first.font_size,
+                )
+                baseline = second[0] if squared else first[1]
+                replacement.set_x(tail.get_x()).shift(
+                    (baseline.get_y() - replacement[0][0].get_y()) * UP
+                )
+                replacements.append(Transform(tail, replacement[0]))
+            self.play(*replacements, run_time=duration(0.48))
+            self.wait(duration(0.32))
+
+        def zero_after(operator, color):
+            zero = MathTex("0", color=color, font_size=first.font_size)
+            return zero.next_to(operator, RIGHT, buff=0.14).shift(0.04 * UP)
+
+        for index in (0, 2):
+            plus, term = second[index : index + 2]
+            rest = second[index + 2 :]
+            substitute(term)
+            zero = zero_after(plus, term.get_color())
+            compact = VGroup(plus.copy(), zero)
+            shift = (term.get_right()[0] - zero.get_right()[0]) * 0.5 * RIGHT
+            self.play(
+                ReplacementTransform(VGroup(plus, term), compact.shift(shift)),
+                rest.animate.shift(-shift),
+                run_time=duration(0.45),
+            )
+            self.play(FadeOut(compact), rest.animate.set_x(0), run_time=duration(0.34))
+
+        # dφ occurs twice. Bring the two zeros together on the same baseline.
+        substitute(first[3], second[5])
+        time = first[:3]
+        zeros = MathTex(r"{}-0", "+0", font_size=first.font_size)
+        zeros[1].set_color(TEAL)
+        zeros.next_to(time, RIGHT, buff=0.14)
+        zeros.shift((first[1].get_y() - zeros[0][0].get_y()) * UP)
+        dx = -VGroup(time, zeros).get_x() * RIGHT
+        zeros.shift(dx)
         self.play(
-            FadeOut(
-                VGroup(flat, grid_note, h_group, leader, target, caption, glow),
-                shift=DOWN * 0.2,
-            ),
-            run_time=1.2,
+            time.animate.shift(dx),
+            ReplacementTransform(first[3], zeros[0]),
+            ReplacementTransform(second[4:], zeros[1]),
+            run_time=duration(0.64),
         )
+        self.wait(duration(0.36))
+        reduced = time.copy().scale_to_fit_width(8.6).center()
+        self.play(
+            FadeOut(zeros), ReplacementTransform(time, reduced), run_time=duration(0.55)
+        )
+        self.wait(duration(0.56))
+        return reduced
 
-    # ------------------------------------------------------------------
-    def act_light_bending(self):
-        horizon = horizon_mobject()
-        photon = photon_sphere_mobject()
+    def expand_time_term(self, line):
+        def equation(fraction, factor):
+            result = MathTex(
+                r"ds^2",
+                "=",
+                r"-\left(1-" + fraction + r"\right)" + factor + r"\,dt^2",
+                font_size=62,
+            )
+            result[2].set_color(GOLD)
+            return result
 
-        # A symmetric family of rays, in units of the mass M.
-        specs = [
-            (7.2, False), (-7.2, True),
-            (6.15, False), (-6.15, True),
-            (5.35, False), (-5.35, True),
-            (4.15, False), (-4.15, True),
+        def change(source, target):
+            self.play(
+                ReplacementTransform(source[:2], target[:2]),
+                ReplacementTransform(expand_glyphs(source[2], target[2]), target[2]),
+                run_time=duration(0.67),
+            )
+            self.add(target)
+            self.wait(duration(0.54))
+            return target
+
+        line = change(line, equation(r"\frac{2GMr}{c^2\Sigma}", r"c^2"))
+        line = change(line, equation(r"\frac{2GMr}{c^2(r^2+a^2\cos^2\theta)}", r"c^2"))
+        # Substitute G = c = 1 directly into the expanded coefficient.
+        return change(line, equation(r"\frac{2Mr}{r^2+a^2\cos^2\theta}", ""))
+
+    def solve_static_limit(self, line):
+        full = MathTex(
+            line[2].tex_string, "=", r"g_{tt}\,dt^2", "<0", font_size=62
+        ).shift(0.53 * UP)
+        full[0].set_color(GOLD)
+        full[2].set_color(GOLD)
+        time, comparison = full[0], full[1:]
+        words = Tex("for timelike particles", font_size=46, color=DIM).shift(
+            1.08 * DOWN
+        )
+        self.play(
+            FadeOut(line[:2]),
+            ReplacementTransform(line[2], time),
+            run_time=duration(0.52),
+        )
+        self.play(Write(comparison), FadeIn(words), run_time=duration(0.76))
+        self.wait(duration(1.08))
+        inequality = MathTex(time.tex_string, "<0", font_size=62)
+        inequality[0].set_color(GOLD)
+        self.play(
+            FadeOut(comparison[:2], words, rate_func=squish_rate_func(smooth, 0, 0.48)),
+            ReplacementTransform(VGroup(time, comparison[2]), inequality),
+            run_time=duration(0.62),
+        )
+        self.wait(duration(0.6))
+
+        # dt² and Σ are positive. Complete the square and take the exterior root.
+        steps = [
+            r"1-\frac{2Mr}{r^2+a^2\cos^2\theta}>0",
+            r"r^2+a^2\cos^2\theta>2Mr",
+            r"r^2-2Mr+a^2\cos^2\theta>0",
+            r"(r-M)^2>M^2-a^2\cos^2\theta",
+            r"r-M>\sqrt{M^2-a^2\cos^2\theta}",
         ]
+        current = VGroup(*inequality[0], *inequality[1])
+        self.remove(inequality)
+        self.add(current)
+        for step in steps:
+            target = MathTex(step, font_size=60)[0]
+            self.play(ReplacementTransform(current, target), run_time=duration(0.56))
+            self.wait(duration(0.52))
+            current = target
 
-        paths = []
-        captured_flags = []
-        for b, flip in specs:
-            path, captured = ray_vmobject(b, flip=flip)
-            paths.append(path)
-            captured_flags.append(captured)
-
-        rays = VGroup(*paths)
-        rays.set_stroke(BLUE, width=1.7, opacity=0.46)
-
-        r_h = RS * RAY_SCALE
-        r_ph = R_PHOTON * RAY_SCALE
-
-        h_label = VGroup(
-            MathTex(r"r_s = 2GM/c^2", font_size=30, color=GOLD),
-            Tex("event horizon", font_size=25, color=FAINT),
-        ).arrange(DOWN, buff=0.06, aligned_edge=LEFT)
-        h_label.move_to(RIGHT * 4.45 + DOWN * 1.55)
-        h_panel = _panel(h_label)
-        h_leader = Line(
-            np.array([r_h * 0.72, -r_h * 0.70, 0.0]),
-            h_panel.get_left() + RIGHT * 0.04,
-            color=GOLD_DEEP,
-            stroke_width=1.1,
-            stroke_opacity=0.65,
+        limit = MathTex(
+            r"r>",
+            r"r_{\rm ergo}(\theta)",
+            r"= M+\sqrt{M^2-a^2\cos^2\theta}",
+            font_size=60,
         )
+        limit[1].set_color(TEAL)
+        self.play(
+            ReplacementTransform(current, VGroup(*limit[0], *limit[2][1:])),
+            FadeIn(limit[1], limit[2][0]),
+            run_time=duration(0.74),
+        )
+        self.add(limit)
+        self.wait(duration(0.68))
+        # For a spinning hole the strict ordering holds off the rotation axis.
+        # At the poles the two surfaces meet.
+        result = MathTex(
+            *limit.tex_strings,
+            ">",
+            r"r_+",
+            r"=M+\sqrt{M^2-a^2}",
+            font_size=54,
+        ).scale_to_fit_width(12.95)
+        result[1].set_color(TEAL)
+        result[4].set_color(BLUE_PALE)
+        self.play(ReplacementTransform(limit, result[:3]), run_time=duration(0.52))
+        self.play(Write(result[3:]), run_time=duration(0.75))
+        self.wait(duration(1.62))
+        self.play(FadeOut(result), run_time=duration(0.46))
 
-        p_label = VGroup(
-            MathTex(r"r_{\rm ph} = 3GM/c^2", font_size=30, color=TEAL),
-            Tex("photon sphere", font_size=25, color=FAINT),
-        ).arrange(DOWN, buff=0.06, aligned_edge=LEFT)
-        p_label.move_to(RIGHT * 4.55 + UP * 2.25)
-        p_panel = _panel(p_label)
-        p_leader = Line(
-            np.array([r_ph * 0.70, r_ph * 0.71, 0.0]),
-            p_panel.get_left() + RIGHT * 0.04,
+
+def ergosphere_interval():
+    interval = MathTex(r"r_+", r"< r <", r"r_{\rm ergo}(\theta)", font_size=63)
+    interval[0].set_color(BLUE_PALE)
+    interval[2].set_color(TEAL)
+    return interval
+
+
+class PenroseProcess(ThreeDScene):
+    """From the sign of the conserved energy to one equatorial Kerr decay."""
+
+    # Manim measures phi from the spin axis. Keep an oblique view even
+    # during the close-up so the trajectories and grid retain their depth.
+    tilt = 34 * DEGREES
+
+    def construct(self):
+        self.camera.should_apply_shading = False
+        self.set_camera_orientation(phi=0, theta=-90 * DEGREES, focal_distance=1e5)
+        self.next_section("Energy in general relativity")
+        energy = self.conserved_energy()
+        self.angular_velocity(energy)
+        self.next_section("The Penrose process")
+        self.extraction()
+
+    def conserved_energy(self):
+        title = Tex("Energy in general relativity", font_size=54).shift(3.04 * UP)
+        prefactor = r"m\frac{dt}{d\tau}"
+        energy = MathTex(
+            r"E_\infty",
+            "=",
+            "-",
+            prefactor,
+            r"\bigl(",
+            "g_{tt}",
+            "+",
+            r"g_{t\phi}",
+            r"\Omega",
+            r"\bigr)",
+            font_size=66,
+        )
+        energy[5].set_color(GOLD)
+        energy[7].set_color(RED)
+        energy[8].set_color(TEAL)
+        energy.shift(1.15 * UP)
+        self.play(Write(title), run_time=duration(0.65))
+        self.play(Write(energy), run_time=duration(1.05))
+        self.wait(duration(0.65))
+
+        future = MathTex(
+            r"\frac{dt}{d\tau}>0",
+            r"\quad\text{for future-directed particles outside the black hole}",
+            font_size=43,
+        ).shift(0.74 * DOWN)
+        spin = MathTex(
+            r"g_{t\phi}<0",
+            r"\quad\text{assuming the black hole rotates in the }{+}\phi\text{ direction}",
+            font_size=43,
+        ).shift(2.17 * DOWN)
+        spin.shift((future[1].get_left()[0] - spin[1].get_left()[0]) * RIGHT)
+        conditions = VGroup(future, spin)
+        conditions.set_x(0).scale_to_fit_width(12.3)
+        spin[0].set_color(RED)
+        for condition, source in ((future, energy[3][1:]), (spin, energy[7])):
+            self.play(TransformFromCopy(source, condition[0]), run_time=duration(0.5))
+            self.play(Write(condition[1]), run_time=duration(0.85))
+        self.wait(duration(1.08))
+
+        signed = MathTex(
+            r"E_\infty",
+            "=",
+            prefactor,
+            r"\bigl(",
+            r"|g_{t\phi}|",
+            r"\Omega",
+            "-",
+            "g_{tt}",
+            r"\bigr)",
+            font_size=66,
+        ).move_to(energy)
+        signed[4].set_color(RED)
+        signed[5].set_color(TEAL)
+        signed[7].set_color(GOLD)
+        # Move the two summands past each other on separate baselines.
+        self.play(
+            energy[5].animate.shift(0.53 * DOWN),
+            energy[7:9].animate.shift(0.53 * UP),
+            FadeOut(energy[6]),
+            run_time=duration(0.36),
+        )
+        self.play(
+            ReplacementTransform(energy[:2], signed[:2]),
+            ReplacementTransform(energy[3:5], signed[2:4]),
+            ReplacementTransform(energy[7:9], signed[4:6]),
+            ReplacementTransform(energy[2], signed[6]),
+            ReplacementTransform(energy[5], signed[7]),
+            ReplacementTransform(energy[9], signed[8]),
+            run_time=duration(0.83),
+        )
+        self.add(signed)
+        self.wait(duration(1.22))
+        self.play(
+            FadeOut(title, future, spin),
+            signed.animate.shift(1.15 * UP),
+            run_time=duration(0.46),
+        )
+        return signed
+
+    def angular_velocity(self, energy):
+        inside = (
+            VGroup(
+                ergosphere_interval().scale(0.78),
+                MathTex(r"\Longrightarrow", font_size=52),
+                MathTex(r"g_{tt}>0", color=GOLD, font_size=52),
+            )
+            .arrange(RIGHT, buff=0.55)
+            .shift(0.56 * UP)
+        )
+        omega = MathTex(
+            r"\Omega", "=", r"\frac{d\phi}{dt}", font_size=58, color=TEAL
+        ).shift(1.38 * DOWN)
+        self.play(Write(inside[:2]), run_time=duration(0.68))
+        self.play(TransformFromCopy(energy[7], inside[2]), run_time=duration(0.52))
+        self.play(
+            TransformFromCopy(energy[5], omega[0]),
+            Write(omega[1:]),
+            run_time=duration(0.72),
+        )
+        self.wait(duration(0.94))
+        threshold = MathTex(
+            r"\Omega",
+            r"<\frac{g_{tt}}{|g_{t\phi}|}",
+            r"\quad\Longrightarrow\quad",
+            r"E_\infty<0",
+            font_size=58,
+        ).move_to(omega)
+        threshold[0].set_color(TEAL)
+        threshold[3].set_color(RED)
+        self.play(
+            ReplacementTransform(omega[0], threshold[0]),
+            ReplacementTransform(omega[1:], threshold[1]),
+            run_time=duration(0.7),
+        )
+        self.play(
+            Write(threshold[2]),
+            TransformFromCopy(energy[0], threshold[3]),
+            run_time=duration(0.63),
+        )
+        self.wait(duration(1.3))
+        self.play(FadeOut(energy, inside, threshold), run_time=duration(0.48))
+
+    def extraction(self):
+        parent, captured, escaping = penrose_decay()
+        incoming = ParticleTrack(parent, BLUE, 0.85, RIGHT + DOWN, tilt=self.tilt)
+        negative = ParticleTrack(captured, RED, 0.5, DOWN, tilt=self.tilt)
+        positive = ParticleTrack(escaping, GOLD, 0.48, LEFT, tilt=self.tilt)
+        introductory_tilt = 56 * DEGREES
+        self.set_camera_orientation(phi=introductory_tilt)
+        grid = spacetime_grid_3d(HORIZON, 5.2)
+        grid.stretch(0.65, 2, about_point=ORIGIN)
+        for curve in grid:
+            curve.set_stroke(opacity=curve.get_stroke_opacity() * 0.31)
+        twist = grid_twist(grid, HORIZON)
+        twist(TAU * 0.24)
+        shell = TransparentErgosphere(HORIZON, SPIN, introductory_tilt)
+        hole = black_hole_sphere(HORIZON).set_z_index(1)
+        self.add_fixed_orientation_mobjects(hole)
+        title = Tex("The Penrose process", font_size=52).shift(3.22 * UP)
+        self.add_fixed_in_frame_mobjects(title)
+
+        def reveal(_, t):
+            self.camera.background_color = interpolate_color(BLACK, SPACE_COLOR, t)
+
+        self.move_camera(
+            theta=self.camera.get_theta(),
+            added_anims=[
+                FadeIn(grid, shell, hole),
+                Write(title),
+                UpdateFromAlphaFunc(VGroup(), reveal, remover=True),
+            ],
+            run_time=duration(0.85),
+        )
+        # Once the tilt settles, let the silhouette zoom with the geometry.
+        center = 0.1 * UP
+        self.move_camera(
+            phi=self.tilt,
+            frame_center=center,
+            added_anims=[
+                UpdateFromAlphaFunc(
+                    shell,
+                    lambda surface, t: surface.orient(self.camera.get_phi()),
+                ),
+            ],
+            run_time=duration(1.25),
+        )
+        self.remove_fixed_orientation_mobjects(hole)
+        hole.rotate(self.tilt, axis=RIGHT)
+        # Point to the shell's equator without replacing the 3D surface.
+        leader = Line(
+            np.sqrt(2) * (RIGHT + UP),
+            2.46 * RIGHT + 2 * UP,
             color=TEAL,
-            stroke_width=1.1,
-            stroke_opacity=0.55,
+            stroke_width=1.9,
         )
-
-        caption = Tex(
-            "light rays bend; those inside the horizon are lost",
-            font_size=28,
-            color=DIM,
+        label = Tex("Ergosphere", color=TEAL, font_size=37).next_to(
+            leader.get_end(), RIGHT, buff=0.12
         )
-        caption.to_corner(DL, buff=0.45)
-        caption_panel = _panel(caption, opacity=0.68)
-
+        label.rotate(self.tilt, axis=RIGHT)
         self.play(
-            FadeIn(horizon, scale=0.9),
-            Create(photon),
-            run_time=1.3,
+            Create(leader),
+            Write(label),
+            run_time=duration(0.72),
+        )
+
+        def drag(start, end):
+            def update(_, alpha):
+                phase = start + (end - start) * alpha
+                twist(TAU * (0.24 + 0.62 * phase), drift=TAU * 0.16 * phase)
+                # Leave the eyes between meridians during the split hold.
+                shell.turn(TAU * 0.31 * phase)
+
+            return UpdateFromAlphaFunc(VGroup(grid, shell), update, rate_func=linear)
+
+        entry = MathTex(r"E_{\rm in}=1", color=BLUE_PALE, font_size=45).next_to(
+            incoming.actor, UP, buff=0.48
+        )
+        entry.rotate(self.tilt, axis=RIGHT)
+        self.play(
+            FadeIn(incoming), Write(entry), drag(0, 0.05), run_time=duration(0.84)
+        )
+        self.wait(duration(0.54))
+        self.play(
+            incoming.travel(parent.time[0], -5),
+            drag(0.05, 0.35),
+            FadeOut(entry, rate_func=squish_rate_func(smooth, 0.05, 0.35)),
+            FadeOut(leader, label, rate_func=squish_rate_func(smooth, 0.46, 0.70)),
+            run_time=duration(2.95),
+        )
+        self.move_camera(
+            zoom=1.95,
+            frame_center=0.80 * UP,
+            added_anims=[
+                incoming.travel(-5, 0, height=0.66),
+                drag(0.35, 0.49),
+                FadeOut(title),
+            ],
+            run_time=duration(1.38),
+        )
+        self.remove_fixed_in_frame_mobjects(title)
+        self.play(incoming.actor.blink(), run_time=duration(0.15))
+
+        # Slow the common time coordinate for the decay. Both fragments
+        # originate on the same event and continue on distinct geodesics.
+        split_time = 1.65
+        self.play(
+            FadeOut(incoming.trail),
+            ReplacementTransform(incoming.actor, negative.actor),
+            TransformFromCopy(incoming.actor, positive.actor),
+            run_time=duration(0.25),
+        )
+        self.add(negative, positive)
+        self.play(
+            negative.travel(0, split_time),
+            positive.travel(0, split_time),
+            drag(0.49, 0.53),
+            run_time=duration(0.78),
+        )
+        falling = MathTex(
+            r"E_-", "=", f"{captured.energy:.2f}", color=RED, font_size=26
+        )
+        falling.next_to(negative.actor, RIGHT, buff=0.18).shift(0.86 * UP)
+        leaving = MathTex(
+            r"E_+", "=", f"{escaping.energy:.2f}", color=GOLD, font_size=26
+        )
+        leaving.next_to(positive.actor, LEFT, buff=0.18).shift(0.92 * UP)
+        for annotation in (falling, leaving):
+            annotation.rotate(self.tilt, axis=RIGHT)
+            annotation.set_stroke(SPACE_COLOR, width=4, background=True)
+            annotation.set_z_index(3)
+        self.play(Write(falling), Write(leaving), run_time=duration(0.55))
+        self.wait(duration(1.05))
+
+        # The opaque horizon masks the captured fragment. Its conserved
+        # energy becomes the change in the black hole's mass.
+        absorbed = (
+            MathTex(
+                r"\Delta E_{\rm BH}",
+                "=",
+                f"{captured.energy:.2f}",
+                color=RED,
+                font_size=21,
+            )
+            .rotate(self.tilt, axis=RIGHT)
+            .set_stroke(BLACK, width=4, background=True)
+            .set_z_index(3)
+        )
+        end = captured.time[-1]
+        self.play(
+            negative.travel(split_time, end),
+            positive.travel(split_time, end),
+            FadeOut(leaving),
+            drag(0.53, 0.6),
+            run_time=duration(1.04),
         )
         self.play(
-            LaggedStart(*[Create(p) for p in paths], lag_ratio=0.06, run_time=1.8),
-            run_time=1.8,
+            ReplacementTransform(falling, absorbed),
+            FadeOut(negative),
+            run_time=duration(0.6),
         )
+        self.wait(duration(0.64))
+        self.move_camera(
+            zoom=1,
+            frame_center=center,
+            added_anims=[
+                positive.travel(end, 8.5, height=0.81),
+                drag(0.6, 0.74),
+                FadeOut(absorbed),
+            ],
+            run_time=duration(1.28),
+        )
+        balance = MathTex(r"E_{\rm in}", "=", r"E_-", "+", r"E_+", font_size=52)
+        balance[0].set_color(BLUE_PALE)
+        balance[2].set_color(RED)
+        balance[4].set_color(GOLD)
+        balance.rotate(self.tilt, axis=RIGHT).shift(
+            center + 3.2 * UP / np.cos(self.tilt)
+        )
+        balance.set_stroke(SPACE_COLOR, width=5, background=True)
         self.play(
-            FadeIn(h_panel, shift=RIGHT * 0.12),
-            Create(h_leader),
-            FadeIn(p_panel, shift=RIGHT * 0.12),
-            Create(p_leader),
-            FadeIn(caption_panel, shift=UP * 0.1),
-            run_time=1.0,
+            positive.travel(8.5, escaping.time[-1]),
+            drag(0.74, 1),
+            Write(balance, rate_func=squish_rate_func(smooth, 0.05, 0.46)),
+            run_time=duration(2.68),
         )
+        self.energy_gain(balance, positive.actor, captured.energy, escaping.energy)
 
-        # Photons travelling along the geodesics.
-        pulses = VGroup()
-        animations = []
-        for path, captured in zip(paths, captured_flags):
-            length = path.get_arc_length()
-            travel = float(np.clip(length / 5.2, 2.2, 5.0))
-
-            core = Dot(radius=0.045, color=INK)
-            halo = Dot(radius=0.135, color=BLUE_PALE, fill_opacity=0.10, stroke_width=0)
-            photon_pulse = VGroup(halo, core).move_to(path.get_start())
-            pulses.add(photon_pulse)
-
-            move = MoveAlongPath(photon_pulse, path, run_time=travel, rate_func=linear)
-            fade = FadeOut(photon_pulse, run_time=0.45)
-            animations.append(Succession(move, fade))
-
-        self.add(pulses)
-        self.play(*animations)
-        self.wait(1.0)
-
+    def energy_gain(self, balance, actor, absorbed, output):
+        numbers = (
+            MathTex("1", "=", f"({absorbed:.2f})", "+", f"{output:.2f}", font_size=54)
+            .rotate(self.tilt, axis=RIGHT)
+            .move_to(balance)
+        )
+        for old, new in zip(balance, numbers, strict=True):
+            new.set_color(old.get_color())
         self.play(
-            FadeOut(
-                VGroup(horizon, photon, rays, h_panel, h_leader,
-                       p_panel, p_leader, caption_panel),
-                shift=DOWN * 0.25,
-            ),
-            run_time=1.5,
+            ReplacementTransform(balance, numbers),
+            actor.animate.raise_arm().look_at(balance.get_center()),
+            run_time=duration(0.72),
         )
-
-    # ------------------------------------------------------------------
-    def act_cinematic(self):
-        sky_path = ensure_lensed_sky()
-        img = ImageMobject(str(sky_path))
-        img.scale_to_fit_height(config.frame_height * 1.01)
-        img.move_to(ORIGIN)
-
-        ring_r = shadow_radius_fraction() * (config.frame_height / 2.0)
-
-        ring = Circle(
-            radius=ring_r, color=GOLD, stroke_width=1.5, stroke_opacity=0.92
+        self.wait(duration(0.83))
+        gain = (
+            MathTex(r"E_{\rm out}", "=", f"{output:.2f}", r"E_{\rm in}", font_size=56)
+            .rotate(self.tilt, axis=RIGHT)
+            .move_to(numbers)
         )
-        inner = Circle(
-            radius=ring_r - 0.012, color=INK, stroke_width=0.8, stroke_opacity=0.22
-        )
-        glow_1 = Circle(
-            radius=ring_r + 0.008, color=GOLD, stroke_width=6, stroke_opacity=0.16
-        )
-        glow_2 = Circle(
-            radius=ring_r + 0.035, color=GOLD_DEEP, stroke_width=15, stroke_opacity=0.06
-        )
-        glow_3 = Circle(
-            radius=ring_r + 0.20, color=GOLD_DEEP,
-            stroke_width=30, stroke_opacity=0.025,
-        )
-        ring_group = VGroup(glow_3, glow_2, glow_1, inner, ring)
-
-        credit = VGroup(
-            Tex("Schwarzschild black hole", font_size=29, color=DIM),
-            MathTex(r"r_s = \frac{2GM}{c^2}", font_size=31, color=GOLD),
-            Tex("a non-rotating mass", font_size=24, color=MUTED),
-        ).arrange(DOWN, buff=0.10, aligned_edge=LEFT)
-        credit.to_corner(DL, buff=0.5)
-
-        self.play(FadeIn(img, run_time=2.2))
-        self.play(FadeIn(ring_group, scale=0.97), run_time=1.0)
-        self.play(FadeIn(credit, shift=UP * 0.12), run_time=0.9)
-        self.wait(0.8)
-
-        self.camera.frame.save_state()
-        self.play(
-            self.camera.frame.animate.scale(0.93),
-            run_time=7.0,
-            rate_func=smooth,
-        )
-        self.wait(2.0)
-
-        self.play(
-            FadeOut(Group(img, ring_group, credit), run_time=1.4),
-        )
-        self.wait(0.2)
+        gain[0].set_color(GOLD)
+        gain[2].set_color(GOLD)
+        gain[3].set_color(BLUE_PALE)
+        self.play(ReplacementTransform(numbers, gain), run_time=duration(0.73))
+        self.wait(duration(1.68))
