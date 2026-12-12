@@ -103,6 +103,20 @@ class PsiCreature(VGroup):
         return self.look_at(target)
 
 
+def side_speech_outline():
+    """A hand-drawn balloon for a speaker on the left of the frame."""
+    return _outline(
+        (-3.27, -0.16),
+        ((-2.90, -0.20), (-2.70, -0.16), (-2.51, -0.03)),
+        ((-2.59, 0.83), (-1.75, 1.04), (-0.10, 1.06)),
+        ((1.61, 1.08), (2.57, 0.96), (2.55, 0.02)),
+        ((2.53, -0.91), (1.76, -1.07), (0.13, -1.05)),
+        ((-1.41, -1.04), (-2.14, -1.02), (-2.42, -0.42)),
+        ((-2.72, -0.44), (-3.02, -0.33), (-3.27, -0.16)),
+        color=BLACK,
+    ).set_stroke(INK, width=2.1)
+
+
 def question_bubble():
     """A continuous ink contour with its tail pointing down toward Psi."""
     outline = _outline(

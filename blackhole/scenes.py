@@ -1,6 +1,8 @@
-"""Preview with manim -pql --fps 30 blackhole/scenes.py KerrMetric PenroseProcess."""
+"""Preview with manim -pql --fps 30 blackhole/scenes.py <SceneName>."""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 from manim import (
@@ -18,11 +20,15 @@ from manim import (
     Create,
     FadeIn,
     FadeOut,
+    Group,
+    ImageMobject,
     LaggedStart,
     Line,
     ManimColor,
     MathTex,
+    Rectangle,
     ReplacementTransform,
+    Scene,
     Tex,
     ThreeDScene,
     Transform,
@@ -36,7 +42,7 @@ from manim import (
     squish_rate_func,
 )
 
-from blackhole.creatures import PsiCreature, question_bubble
+from blackhole.creatures import PsiCreature, question_bubble, side_speech_outline
 from blackhole.objects import (
     VIEW_TILT,
     KerrView,
@@ -52,6 +58,8 @@ from blackhole.objects import (
 )
 from blackhole.penrose import HORIZON, SPIN, penrose_decay
 from blackhole.theme import BLUE, BLUE_PALE, DIM, GOLD, INK, RED, TEAL
+from blackhole.trace_picture import trace_picture
+from blackhole.waves import WaveSurface
 
 # A slightly more deliberate pace keeps the equations readable while preserving
 # the same sequence and motion.  All scene timings go through this helper.
@@ -97,6 +105,19 @@ def expand_glyphs(source, target) -> VGroup:
             seed = glyph.copy().scale(0.01).move_to(source[nearest]).set_opacity(0)
             glyphs.add(seed)
     return glyphs
+
+
+def explain_in_place(scene, term, phrase):
+    """Turn one term into words and restore its exact original outlines."""
+    animated = expand_glyphs(term.copy(), phrase)
+    original = animated.copy()
+    label = expand_glyphs(phrase, term)
+    scene.remove(term)
+    scene.play(Transform(animated, label), run_time=duration(0.5))
+    scene.wait(duration(0.8))
+    scene.play(Transform(animated, original), run_time=duration(0.5))
+    scene.remove(animated)
+    scene.add(term)
 
 
 def wrap_metric(metric: MathTex, radius: float) -> UpdateFromAlphaFunc:
@@ -309,21 +330,7 @@ class KerrMetric(ThreeDScene):
             elif i == len(terms) - 1:
                 phrase.align_to(term, LEFT)
 
-            animated = expand_glyphs(term.copy(), phrase)
-            original = animated.copy()
-            label = expand_glyphs(phrase, term)
-            self.remove(term)
-            self.play(
-                Transform(animated, label),
-                run_time=duration(0.5),
-            )
-            self.wait(duration(0.8))
-            self.play(
-                Transform(animated, original),
-                run_time=duration(0.5),
-            )
-            self.remove(animated)
-            self.add(term)
+            explain_in_place(self, term, phrase)
 
         self.add(metric)
         self.wait(duration(0.5))
@@ -1051,3 +1058,408 @@ class PenroseProcess(ThreeDScene):
         gain[3].set_color(BLUE_PALE)
         self.play(ReplacementTransform(numbers, gain), run_time=duration(0.73))
         self.wait(duration(1.68))
+
+
+CHAPTER_3_ASSETS = Path(__file__).resolve().parents[1] / "assets" / "superradiance"
+AREA_FACTOR = r"\frac{\kappa}{8\pi}"
+HORIZON_SPIN = r"\Omega_H"
+
+
+def first_law_line(*parts, size=105):
+    """Keep the symbols recognizable as the first law is rearranged."""
+    colors = {"dM": GOLD, "dA": BLUE_PALE, "dJ": TEAL, HORIZON_SPIN: RED}
+    line = MathTex(*parts, font_size=size)
+    for token, part in zip(line, parts, strict=True):
+        if part in colors:
+            token.set_color(colors[part])
+    return line
+
+
+class BlackHoleSuperradiance(Scene):
+    """From Zel'dovich's rotating cylinder to amplified scalar waves."""
+
+    def construct(self):
+        self.next_section("Zel'dovich's rotating cylinder")
+        self.papers()
+        self.next_section("The first law")
+        self.first_law()
+        self.next_section("Hawking's area theorem")
+        area = self.area_theorem()
+        bound = self.energy_bound(area)
+        self.next_section("Incoming scalar wave")
+        mode = self.incident_wave(bound)
+        self.next_section("Energy and angular momentum fluxes")
+        transfer = self.mode_fluxes(mode)
+        self.next_section("Superradiance")
+        factored = self.substitute_flux(bound, transfer)
+        self.amplification(factored)
+
+    def papers(self):
+        pages = Group(
+            *(
+                ImageMobject(
+                    str(CHAPTER_3_ASSETS / f"zeldovich-{year}.png")
+                ).scale_to_fit_height(7.4)
+                for year in (1971, 1972)
+            )
+        ).arrange(RIGHT, buff=0.42)
+
+        # Page 180 starts with references from the preceding article. Locate
+        # the titles in normalized page coordinates measured from the top left.
+        def highlight(page, x, y, width, height):
+            return Rectangle(
+                width=width * page.width,
+                height=height * page.height,
+                stroke_width=0,
+                fill_color="#FFD54D",
+                fill_opacity=0.34,
+            ).move_to(
+                page.get_corner(UP + LEFT)
+                + x * page.width * RIGHT
+                + y * page.height * DOWN,
+                aligned_edge=UP + LEFT,
+            )
+
+        titles = VGroup(
+            highlight(pages[0], 0.086, 0.289, 0.434, 0.023),
+            highlight(pages[1], 0.073, 0.062, 0.709, 0.036),
+        )
+        self.play(FadeIn(pages), run_time=duration(0.52))
+        self.wait(duration(0.53))
+        for title in titles:
+            full = title.copy()
+            title.stretch(0.001, 0, about_edge=LEFT)
+            self.play(Transform(title, full), run_time=duration(0.58))
+            self.wait(duration(1.04))
+        self.play(FadeOut(pages), FadeOut(titles), run_time=duration(0.46))
+
+    def first_law(self):
+        heading = Tex("First Law of Black Hole Thermodynamics", font_size=51)
+        heading.shift(2.8 * UP)
+        law = first_law_line(
+            "dM", "=", AREA_FACTOR, "dA", "+", HORIZON_SPIN, "dJ", size=80
+        )
+        # Leave room for the full-size labels without moving the operators.
+        centers = (-4.06, -2.83, -1.60, -0.02, 1.36, 2.73, 4.31)
+        for token, x in zip(law, centers, strict=True):
+            token.set_x(x)
+        law.set_x(0)
+        self.play(Write(heading), run_time=duration(0.78))
+        self.play(Write(law), run_time=duration(0.96))
+        self.wait(duration(0.7))
+
+        mass, equals, factor, area, _, omega, momentum = law
+        # Include the rule in the morph so it spans the longer numerator.
+        # Keep the denominator fixed and outside the animated group.
+        numerator = VGroup(factor[0], factor[1])
+        self.remove(factor)
+        self.add(numerator, *factor[2:])
+        for term, words, edge in (
+            (mass, r"Black hole\\mass (energy)", RIGHT),
+            (numerator, r"Surface\\gravity", ORIGIN),
+            (area, r"Horizon\\area", ORIGIN),
+            (omega, r"Horizon\\angular\\velocity", ORIGIN),
+            (momentum, r"Angular\\momentum", LEFT),
+        ):
+            label = Tex(words, font_size=52, color=term.get_color())[0]
+            if term is numerator:
+                label.next_to(factor[1], UP, buff=0.16)
+                rule = factor[1].copy().stretch_to_fit_width(label.width + 0.06)
+                label = VGroup(*label, rule)
+            else:
+                label.move_to(term, aligned_edge=edge).set_y(equals.get_y())
+            explain_in_place(self, term, label)
+
+        self.add(law)
+        self.wait(duration(0.4))
+        self.play(FadeOut(heading), FadeOut(law), run_time=duration(0.46))
+
+    def area_theorem(self):
+        portrait = ImageMobject(str(CHAPTER_3_ASSETS / "hawking.jpg"))
+        portrait.scale_to_fit_height(6.4)
+        center = 2.48 * RIGHT + 0.95 * UP
+        bubble = side_speech_outline().scale(1.08, about_point=ORIGIN).shift(center)
+        bubble.stretch(1.42, 1, about_point=center)
+        area = first_law_line("dA", r"\geq", "0", size=104)
+        area.move_to(center + 0.72 * UP)
+        meaning = Tex(
+            r"The horizon area never decreases\\"
+            r"if matter satisfies the\\"
+            r"weak energy condition.",
+            font_size=32,
+        ).move_to(center + 0.55 * DOWN)
+        # This ordering brings out the glasses before the busy background.
+        self.play(trace_picture(portrait, seed=352), run_time=duration(1.2))
+        self.wait(duration(0.16))
+        self.play(
+            portrait.animate.scale_to_fit_height(5.65).move_to(3.35 * LEFT),
+            run_time=duration(0.58),
+        )
+        self.play(Create(bubble), run_time=duration(0.49))
+        self.play(Write(area), run_time=duration(0.62))
+        self.play(Write(meaning), run_time=duration(0.72))
+        self.wait(duration(2.4))
+        self.play(
+            FadeOut(portrait),
+            FadeOut(bubble),
+            FadeOut(meaning),
+            area.animate.move_to(ORIGIN),
+            run_time=duration(0.54),
+        )
+        self.wait(duration(0.51))
+        return area
+
+    def energy_bound(self, area):
+        # Multiplying by the nonnegative coefficient also covers extremal Kerr.
+        sign = MathTex(r"\kappa", r"\geq 0", font_size=104)
+        sign.move_to(2.39 * LEFT)
+        self.play(
+            area.animate.shift(1.8 * RIGHT),
+            Write(sign, rate_func=squish_rate_func(smooth, 0.32, 1)),
+            run_time=duration(0.77),
+        )
+        self.wait(duration(0.46))
+        product = first_law_line(AREA_FACTOR, "dA", r"\geq", "0")
+        self.play(
+            ReplacementTransform(area, product[1:]),
+            ReplacementTransform(sign[0], product[0][0]),
+            Write(product[0][1:], rate_func=squish_rate_func(smooth, 0.35, 1)),
+            FadeOut(sign[1], rate_func=squish_rate_func(smooth, 0, 0.35)),
+            run_time=duration(0.68),
+        )
+        self.wait(duration(0.75))
+
+        chain = first_law_line(
+            "dM",
+            "-",
+            HORIZON_SPIN,
+            "dJ",
+            "=",
+            AREA_FACTOR,
+            "dA",
+            r"\geq",
+            "0",
+            size=84,
+        )
+        # Keep the area inequality intact as the first law supplies its left side.
+        self.play(
+            ReplacementTransform(
+                product, chain[5:], rate_func=squish_rate_func(smooth, 0, 0.65)
+            ),
+            Write(chain[:5], rate_func=squish_rate_func(smooth, 0.3, 1)),
+            run_time=duration(1.25),
+        )
+        self.wait(duration(1.22))
+        result = first_law_line("dM", "-", HORIZON_SPIN, "dJ", r"\geq", "0")
+        self.play(
+            FadeOut(chain[4:7], scale=0.2, target_position=result[4]),
+            ReplacementTransform(chain[:4], result[:4]),
+            ReplacementTransform(chain[7:], result[4:]),
+            run_time=duration(0.68),
+        )
+        self.wait(duration(1.15))
+        return result
+
+    def wave_shot(self, start, end, seconds):
+        """Continue the same packet across the pause for the derivation."""
+        surface = WaveSurface(960 if self.camera.pixel_width < 1000 else 1650)
+        image = ImageMobject(surface.frame(start)).scale_to_fit_width(surface.width)
+        image.shift(0.71 * DOWN).set_z_index(-2)
+        self.add(image)
+
+        def scatter(mob, alpha):
+            pixels = mob.get_pixel_array()
+            pixels[:] = surface.frame(start + (end - start) * alpha)
+            pixels[:, :, 3] = round(255 * smooth(min(1, alpha / 0.09)))
+
+        self.play(
+            UpdateFromAlphaFunc(image, scatter, rate_func=linear),
+            run_time=duration(seconds),
+        )
+        return image
+
+    def incident_wave(self, bound):
+        mode = MathTex(
+            r"\Phi_{\rm in}",
+            r"\sim",
+            r"\frac{S(\theta)}{r}",
+            r"e^{i(m\phi-\omega t-kr)}",
+            font_size=68,
+        ).shift(2.94 * UP)
+        mode[0].set_color(BLUE_PALE)
+        phase = mode[3]
+        phase[3].set_color(TEAL)  # m
+        phase[6].set_color(GOLD)  # omega
+        self.play(FadeOut(bound), run_time=duration(0.38))
+        self.play(Write(mode), run_time=duration(0.84))
+        field = self.wave_shot(-122, -6, 4.4)
+        self.play(FadeOut(field), run_time=duration(0.43))
+        return mode
+
+    def mode_fluxes(self, mode):
+        # The t and phi derivatives do not depend on the radial solution.
+        angular = MathTex(r"\partial_\phi\Phi", "=", "i", "m", r"\Phi", font_size=65)
+        temporal = MathTex(
+            r"\partial_t\Phi", "=", "-i", r"\omega", r"\Phi", font_size=65
+        )
+        VGroup(angular, temporal).arrange(RIGHT, buff=1.46)
+        angular[3].set_color(TEAL)
+        temporal[3].set_color(GOLD)
+        for derivative, source in ((angular, mode[3][3:5]), (temporal, mode[3][6:8])):
+            self.play(
+                Write(derivative[:3]),
+                TransformFromCopy(source, derivative[3:]),
+                run_time=duration(0.77),
+            )
+        self.wait(duration(0.73))
+        relation = MathTex(
+            r"\partial_\phi\Phi",
+            "=",
+            r"\frac{m}{\omega}",
+            r"(-\partial_t\Phi)",
+            font_size=73,
+        ).shift(1.38 * UP)
+        color_ratio(relation[2])
+        self.play(
+            FadeOut(mode),
+            ReplacementTransform(angular[:2], relation[:2]),
+            ReplacementTransform(VGroup(angular[3], temporal[3]), relation[2]),
+            ReplacementTransform(temporal[0], relation[3]),
+            FadeOut(VGroup(angular[2], angular[4], temporal[1:3], temporal[4])),
+            run_time=duration(0.75),
+        )
+
+        stress = MathTex(
+            r"T^r{}_\nu",
+            "=",
+            r"\operatorname{Re}\!\left[(\partial^r\Phi)^*"
+            r"\,\partial_\nu\Phi\right]",
+            r"\qquad \nu=t,\phi",
+            font_size=59,
+        ).shift(1.25 * DOWN)
+        self.play(Write(stress), run_time=duration(1.05))
+        self.wait(duration(0.94))
+        flux = MathTex(
+            r"T^r{}_\phi", "=", r"\frac{m}{\omega}", r"(-T^r{}_t)", font_size=86
+        )
+        color_ratio(flux[2])
+        flux[0].set_color(TEAL)
+        flux[3].set_color(GOLD)
+        self.play(
+            ReplacementTransform(relation, flux),
+            FadeOut(stress),
+            run_time=duration(0.73),
+        )
+
+        for term, words, edge in (
+            (flux[0], r"Angular momentum\\flux", RIGHT),
+            (flux[3], r"Energy\\flux", LEFT),
+        ):
+            label = Tex(words, color=term.get_color(), font_size=44)[0]
+            label.move_to(term, aligned_edge=edge).set_y(flux[1].get_y())
+            explain_in_place(self, term, label)
+        transfer = first_law_line("dJ", "=", r"\frac{m}{\omega}", "dM", size=89)
+        color_ratio(transfer[2])
+        self.add(flux)
+        self.play(ReplacementTransform(flux, transfer), run_time=duration(0.7))
+        self.wait(duration(0.79))
+        return transfer
+
+    def substitute_flux(self, bound, transfer):
+        bound.scale(0.8)
+        self.play(
+            transfer.animate.scale(0.83).shift(2.45 * UP),
+            FadeIn(bound, rate_func=squish_rate_func(smooth, 0.48, 1)),
+            run_time=duration(0.84),
+        )
+        self.wait(duration(0.53))
+        substituted = first_law_line(
+            "dM", "-", HORIZON_SPIN, r"\frac{m}{\omega}", "dM", r"\geq", "0", size=84
+        )
+        color_ratio(substituted[3])
+        self.play(
+            ReplacementTransform(bound[:3], substituted[:3]),
+            ReplacementTransform(bound[4:], substituted[5:]),
+            FadeOut(bound[3], scale=0.2),
+            FadeOut(transfer[:2]),
+            ReplacementTransform(transfer[2:], substituted[3:5]),
+            run_time=duration(0.72),
+        )
+        self.wait(duration(0.67))
+        factored = first_law_line(
+            r"\Bigl(",
+            "1",
+            "-",
+            r"\frac{m}{\omega}",
+            HORIZON_SPIN,
+            r"\Bigr)",
+            "dM",
+            r"\geq",
+            "0",
+            size=80,
+        )
+        color_ratio(factored[3])
+        self.play(
+            Write(factored[0]),
+            Write(factored[5]),
+            ReplacementTransform(substituted[:2], factored[1:3]),
+            ReplacementTransform(substituted[2:4], factored[3:5]),
+            ReplacementTransform(substituted[4:], factored[6:]),
+            run_time=duration(0.69),
+        )
+        self.wait(duration(1.1))
+        return factored
+
+    def amplification(self, factored):
+        # A negative prefactor permits energy extraction. Zero flux also
+        # satisfies the area inequality, so the strict loss is conditional.
+        spin = first_law_line(
+            "0<",
+            r"\omega",
+            "<",
+            "m",
+            HORIZON_SPIN,
+            r"\quad\text{allows}\quad",
+            "dM",
+            "<0",
+            size=60,
+        ).shift(1.27 * DOWN)
+        spin[1].set_color(GOLD)
+        spin[3].set_color(TEAL)
+        self.play(factored.animate.shift(1.15 * UP), run_time=duration(0.44))
+        self.play(Write(spin[:5]), run_time=duration(0.55))
+        self.play(Write(spin[5:]), run_time=duration(0.59))
+        self.wait(duration(1.57))
+        balance = first_law_line(
+            r"E_{\rm out}", "-", r"E_{\rm in}", "=", "-", "dM", ">", "0", size=75
+        )
+        balance[0].set_color(GOLD)
+        balance[2].set_color(BLUE_PALE)
+        self.play(
+            FadeOut(factored),
+            FadeOut(spin[:6]),
+            ReplacementTransform(spin[6:], balance[5:]),
+            Write(balance[:5]),
+            run_time=duration(0.9),
+        )
+        self.wait(duration(1.15))
+
+        gain = MathTex(r"E_{\rm out}", ">", r"E_{\rm in}", font_size=79).shift(
+            2.94 * UP
+        )
+        gain[0].set_color(GOLD)
+        gain[2].set_color(BLUE_PALE)
+        self.play(
+            ReplacementTransform(balance[0], gain[0]),
+            ReplacementTransform(balance[6], gain[1]),
+            ReplacementTransform(balance[2], gain[2]),
+            FadeOut(VGroup(balance[1], *balance[3:6], balance[7])),
+            run_time=duration(0.75),
+        )
+        self.wave_shot(-6, 114, 4.73)
+        self.wait(duration(1))
+
+
+def color_ratio(fraction):
+    fraction[0].set_color(TEAL)
+    fraction[-1].set_color(GOLD)

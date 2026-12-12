@@ -14,6 +14,7 @@
           python = pkgs.python3.withPackages (ps: with ps; [
             manim
             numpy
+            opencv4
             pillow
           ]);
           texlive = pkgs.texlive.withPackages (ps: with ps; [
